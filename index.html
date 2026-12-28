@@ -383,9 +383,8 @@
                 x: data.dates,
                 y: data.oneRepMaxes,
                 customdata: data.customdata,
-                mode: 'lines+markers',
+                mode: 'markers',
                 type: 'scatter',
-                line: { color: '#4575b4', width: 1.5 },
                 marker: { color: '#4575b4', size: 8 },
                 hovertemplate: '%{customdata[0]}<br>Estimated 1RM: %{y:.1f} lb<br>Set: %{customdata[1]} reps &times; %{customdata[2]} lb<extra></extra>',
                 showlegend: false
