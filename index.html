@@ -37,6 +37,7 @@
         }
         button:hover { background: #ddd; }
         #loading { padding: 40px; font-size: 18px; }
+        .estimate-note { max-width: 900px; padding: 0 16px; margin-bottom: 16px; font-size: 13px; line-height: 1.5; color: #666; }
         nav { padding: 12px; font-size: 14px; }
         nav a { color: #4575b4; text-decoration: none; margin: 0 8px; }
         nav a:hover { text-decoration: underline; }
@@ -54,9 +55,13 @@
     <div id="loading">Fetching data...</div>
     <div id="plot-bench" class="plot"></div>
     <div id="plot-bench-top" class="plot"></div>
+    <p class="estimate-note">Estimated 1RM uses Epley: weight &times; (1 + reps / 30) for sets of 2&ndash;10 reps; singles use the recorded weight. Each date shows the best estimate across its sets. Entries with unknown set breaks are excluded.</p>
+    <div id="plot-bench-1rm" class="plot"></div>
     <div id="plot-deadlift" class="plot"></div>
+    <div id="plot-deadlift-1rm" class="plot"></div>
     <div id="plot-squat-volume" class="plot"></div>
     <div id="plot-squat" class="plot"></div>
+    <div id="plot-squat-1rm" class="plot"></div>
 
     <script>
         function parseSet(val) {
@@ -208,6 +213,53 @@
             return { dates, topWeights, repsAtTop, hoverTexts };
         }
 
+        function estimateOneRepMax(value) {
+            const parts = (value || '').trim().split(/x/i).map(part => part.trim());
+            // Reject unknown loads and partial numbers instead of letting parseFloat guess.
+            if (parts.length > 3 || !parts.every(part => /^\d+(?:\.\d+)?$/.test(part))) return null;
+            if (parts.length === 3 && (!Number.isInteger(Number(parts[0])) || Number(parts[0]) < 1)) return null;
+
+            const { repsPerSet, weight } = parseSet(value);
+            if (!Number.isFinite(weight) || weight <= 0 || !Number.isInteger(repsPerSet) || repsPerSet < 1 || repsPerSet > 10) return null;
+
+            const oneRepMax = repsPerSet === 1 ? weight : weight * (1 + repsPerSet / 30);
+            if (!Number.isFinite(oneRepMax)) return null;
+            return { oneRepMax, repsPerSet, weight };
+        }
+
+        function extractOneRepMax(dataRows, colStart, colEnd) {
+            const bestByDate = new Map();
+            for (const row of dataRows) {
+                if (!row) continue;
+                const dateStr = (row[0] || '').trim();
+                if (!dateStr) continue;
+                const date = fixDate(dateStr);
+                if (!date) continue;
+                // A total across unknown bench sets cannot identify reps in a single set.
+                if (colStart === 1 && /bench.*set breaks unknown/i.test(row[17] || '')) continue;
+
+                const dateKey = date.getTime();
+                for (let c = colStart; c <= colEnd && c < row.length; c++) {
+                    const value = row[c] || '';
+                    if (colStart === 11 && !/x/i.test(value) && /Squat reps unspecified|Back Squat: Source abbreviation\/omission/i.test(row[18] || '')) continue;
+                    const estimate = estimateOneRepMax(value);
+                    if (!estimate) continue;
+                    const previous = bestByDate.get(dateKey);
+                    if (!previous || estimate.oneRepMax > previous.oneRepMax) {
+                        bestByDate.set(dateKey, { date, dateStr, ...estimate });
+                    }
+                }
+            }
+
+            // Continued rows and multiple workouts on one date share one best estimate.
+            const sessions = [...bestByDate.values()].sort((a, b) => a.date - b.date);
+            return {
+                dates: sessions.map(session => session.date),
+                oneRepMaxes: sessions.map(session => session.oneRepMax),
+                customdata: sessions.map(session => [session.dateStr, session.repsPerSet, session.weight])
+            };
+        }
+
         function makeColorbar(dateNums) {
             const valid = dateNums.filter(d => d > 0);
             const mn = Math.min(...valid), mx = Math.max(...valid);
@@ -319,6 +371,37 @@
             Plotly.newPlot(divId, [trace], layout, { responsive: true, displayModeBar: false });
         }
 
+        function plotOneRepMax(divId, data, title) {
+            if (data.oneRepMaxes.length === 0) {
+                Plotly.purge(divId);
+                document.getElementById(divId).textContent = `No ${title.toLowerCase()} sets with known reps and weight.`;
+                return;
+            }
+            document.getElementById(divId).textContent = '';
+
+            const trace = {
+                x: data.dates,
+                y: data.oneRepMaxes,
+                customdata: data.customdata,
+                mode: 'lines+markers',
+                type: 'scatter',
+                line: { color: '#4575b4', width: 1.5 },
+                marker: { color: '#4575b4', size: 8 },
+                hovertemplate: '%{customdata[0]}<br>Estimated 1RM: %{y:.1f} lb<br>Set: %{customdata[1]} reps &times; %{customdata[2]} lb<extra></extra>',
+                showlegend: false
+            };
+            const layout = {
+                title: { text: `${title} (estimated 1RM)`, font: { color: '#333', size: 20 } },
+                xaxis: { title: 'Date', gridcolor: '#e0e0e0', type: 'date' },
+                yaxis: { title: 'Estimated 1RM (lb)', gridcolor: '#e0e0e0' },
+                showlegend: false,
+                paper_bgcolor: '#ffffff',
+                plot_bgcolor: '#ffffff',
+                margin: { t: 50, b: 50, l: 60, r: 20 }
+            };
+            Plotly.newPlot(divId, [trace], layout, { responsive: true, displayModeBar: false });
+        }
+
         async function loadData() {
             document.getElementById('loading').style.display = 'block';
             document.getElementById('status').textContent = 'Loading...';
@@ -348,21 +431,28 @@
             }
 
             const rows = parseCSV(text);
-            const dataRows = rows.slice(2);
+            // CSV endpoints can return one or two header rows; keep every dated workout.
+            const dataRows = rows.filter(row => row.length > 1 && fixDate((row[0] || '').trim()));
 
             const bench = extractVolume(dataRows, 1, 5);
             const benchTop = extractTopWeight(dataRows, 1, 5, 'maxSet');
             const deadlift = extractTopWeight(dataRows, 6, 10, 'total');
             const squat = extractTopWeight(dataRows, 11, 15, 'maxSet');
             const squatVolume = extractVolume(dataRows, 11, 15);
+            const benchOneRepMax = extractOneRepMax(dataRows, 1, 5);
+            const deadliftOneRepMax = extractOneRepMax(dataRows, 6, 10);
+            const squatOneRepMax = extractOneRepMax(dataRows, 11, 15);
 
             document.getElementById('loading').style.display = 'none';
 
             plotVolume('plot-bench', bench, 'Bench', [130, 175], [1300, 4500]);
             plotTopWeight('plot-bench-top', benchTop, 'Bench (top set)', 5);
+            plotOneRepMax('plot-bench-1rm', benchOneRepMax, 'Bench');
             plotTopWeight('plot-deadlift', deadlift, 'Deadlift', 5);
+            plotOneRepMax('plot-deadlift-1rm', deadliftOneRepMax, 'Deadlift');
             plotVolume('plot-squat-volume', squatVolume, 'Squat (mean vs volume)');
             plotTopWeight('plot-squat', squat, 'Squat', 7);
+            plotOneRepMax('plot-squat-1rm', squatOneRepMax, 'Squat');
 
             const now = new Date();
             document.getElementById('status').textContent =
