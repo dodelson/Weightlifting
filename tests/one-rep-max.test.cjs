@@ -117,4 +117,67 @@ test('an empty 1RM series clears a previous plot and shows a readable message', 
     assert.match(nodes.get('plot-bench-1rm').textContent, /No bench sets/);
 });
 
+test('the trend preserves constant values and never changes observed points', () => {
+    const { context } = createPage();
+    const data = {
+        dates: [new Date('1/1/2026'), new Date('1/10/2026'), new Date('1/20/2026')],
+        oneRepMaxes: [150, 150, 150]
+    };
+    const original = JSON.stringify(data);
+    const trend = context.smoothOneRepMax(data);
+    assert.ok(trend.values.length > data.dates.length);
+    trend.values.forEach(value => near(value, 150));
+    assert.equal(trend.dates[0].getTime(), data.dates[0].getTime());
+    assert.equal(trend.dates.at(-1).getTime(), data.dates.at(-1).getTime());
+    assert.equal(JSON.stringify(data), original);
+});
+
+test('the trend damps a spike and weights elapsed days rather than workout count', () => {
+    const { context } = createPage();
+    const spike = context.smoothOneRepMax({
+        dates: [new Date('1/1/2026'), new Date('1/2/2026'), new Date('1/3/2026')],
+        oneRepMaxes: [100, 200, 100]
+    });
+    assert.ok(spike.values[1] > 100 && spike.values[1] < 150);
+    assert.ok(spike.values.every(value => value >= 100 && value <= 200));
+    const irregular = context.smoothOneRepMax({
+        dates: [new Date('1/1/2026'), new Date('1/30/2026')],
+        oneRepMaxes: [100, 200]
+    });
+    assert.ok(irregular.values[0] < 120);
+    assert.ok(irregular.values.at(-1) > 180);
+});
+
+test('the trend breaks across training gaps and omits isolated observations', () => {
+    const { context } = createPage();
+    const trend = context.smoothOneRepMax({
+        dates: ['1/1/2026', '1/2/2026', '5/1/2026', '5/2/2026', '9/1/2026'].map(date => new Date(date)),
+        oneRepMaxes: [100, 110, 150, 160, 180]
+    });
+    assert.equal(trend.values.filter(value => value === null).length, 1);
+    assert.equal(trend.dates.filter(date => date === null).length, 1);
+    assert.equal(trend.dates.at(-1).getTime(), new Date('5/2/2026').getTime());
+    for (const data of [
+        { dates: [], oneRepMaxes: [] },
+        { dates: [new Date('1/1/2026')], oneRepMaxes: [100] }
+    ]) assert.equal(context.smoothOneRepMax(data).dates.length, 0);
+});
+
+test('all three 1RM charts overlay a separate trend on the original markers', async () => {
+    const rows = ['1/1/2026', '1/10/2026', '1/20/2026'].map(date =>
+        workout(date, { 1: '5x130', 6: '5x200', 11: '5x180' }));
+    const csv = [['Date', 'Bench'], ...rows].map(row => row.join(',')).join('\n');
+    const { context, plots } = createPage(csv);
+    await context.loadData();
+    for (const lift of ['bench', 'deadlift', 'squat']) {
+        const { traces } = plots.get(`plot-${lift}-1rm`);
+        assert.equal(traces.length, 2);
+        assert.equal(traces[0].mode, 'markers');
+        assert.equal(traces[0].x.length, 3);
+        assert.equal(traces[1].mode, 'lines');
+        assert.equal(traces[1].connectgaps, false);
+        assert.ok(traces[1].x.length > traces[0].x.length);
+    }
+});
+
 module.exports = { createPage };

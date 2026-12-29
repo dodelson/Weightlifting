@@ -55,7 +55,7 @@
     <div id="loading">Fetching data...</div>
     <div id="plot-bench" class="plot"></div>
     <div id="plot-bench-top" class="plot"></div>
-    <p class="estimate-note">Estimated 1RM uses Epley: weight &times; (1 + reps / 30) for sets of 2&ndash;10 reps; singles use the recorded weight. Each date shows the best estimate across its sets. Entries with unknown set breaks are excluded.</p>
+    <p class="estimate-note">Estimated 1RM uses Epley: weight &times; (1 + reps / 30) for sets of 2&ndash;10 reps; singles use the recorded weight. Each date shows the best estimate across its sets. Entries with unknown set breaks are excluded. The orange curve shows a smoothed trend; breaks longer than 60 days are left blank.</p>
     <div id="plot-bench-1rm" class="plot"></div>
     <div id="plot-deadlift" class="plot"></div>
     <div id="plot-deadlift-1rm" class="plot"></div>
@@ -260,6 +260,47 @@
             };
         }
 
+        function smoothOneRepMax(data) {
+            const day = 24 * 60 * 60 * 1000;
+            const bandwidth = 15 * day;
+            const samples = data.dates.map((date, i) => ({ time: date.getTime(), value: data.oneRepMaxes[i] }))
+                .filter(sample => Number.isFinite(sample.time) && Number.isFinite(sample.value))
+                .sort((a, b) => a.time - b.time);
+            const dates = [], values = [];
+            const segments = [];
+            for (const sample of samples) {
+                const segment = segments[segments.length - 1];
+                if (!segment || sample.time - segment[segment.length - 1].time > 60 * day) {
+                    segments.push([sample]);
+                } else {
+                    segment.push(sample);
+                }
+            }
+
+            for (const segment of segments) {
+                if (segment.length < 2) continue;
+                if (dates.length) { dates.push(null); values.push(null); }
+                const first = segment[0].time, last = segment[segment.length - 1].time;
+                // Evaluate daily, within observed dates only. Gaussian weights use elapsed
+                // time (not workout count), with a 15-day bandwidth and a 3-sigma cutoff.
+                const appendEstimate = time => {
+                    let weightedSum = 0, totalWeight = 0;
+                    for (const sample of segment) {
+                        const distance = (sample.time - time) / bandwidth;
+                        if (Math.abs(distance) > 3) continue;
+                        const weight = Math.exp(-0.5 * distance * distance);
+                        weightedSum += weight * sample.value;
+                        totalWeight += weight;
+                    }
+                    dates.push(new Date(time));
+                    values.push(totalWeight ? weightedSum / totalWeight : null);
+                };
+                for (let time = first; time < last; time += day) appendEstimate(time);
+                appendEstimate(last);
+            }
+            return { dates, values };
+        }
+
         function makeColorbar(dateNums) {
             const valid = dateNums.filter(d => d > 0);
             const mn = Math.min(...valid), mx = Math.max(...valid);
@@ -389,6 +430,20 @@
                 hovertemplate: '%{customdata[0]}<br>Estimated 1RM: %{y:.1f} lb<br>Set: %{customdata[1]} reps &times; %{customdata[2]} lb<extra></extra>',
                 showlegend: false
             };
+            const trend = smoothOneRepMax(data);
+            const traces = [trace];
+            if (trend.dates.length) {
+                traces.push({
+                    x: trend.dates,
+                    y: trend.values,
+                    mode: 'lines',
+                    type: 'scatter',
+                    line: { color: '#d95f02', width: 3 },
+                    connectgaps: false,
+                    hovertemplate: '%{x|%b %d, %Y}<br>Smoothed 1RM: %{y:.1f} lb<extra>Trend</extra>',
+                    showlegend: false
+                });
+            }
             const layout = {
                 title: { text: `${title} (estimated 1RM)`, font: { color: '#333', size: 20 } },
                 xaxis: { title: 'Date', gridcolor: '#e0e0e0', type: 'date' },
@@ -398,7 +453,7 @@
                 plot_bgcolor: '#ffffff',
                 margin: { t: 50, b: 50, l: 60, r: 20 }
             };
-            Plotly.newPlot(divId, [trace], layout, { responsive: true, displayModeBar: false });
+            Plotly.newPlot(divId, traces, layout, { responsive: true, displayModeBar: false });
         }
 
         async function loadData() {
