@@ -125,12 +125,58 @@
         }
 
         function fixDate(dateStr) {
-            let parsed = new Date(dateStr);
-            if (isNaN(parsed.getTime())) return null;
-            if (parsed.getFullYear() > 2026) {
-                parsed.setFullYear(parsed.getFullYear() - 3);
-            }
+            const text = (dateStr || '').trim();
+            const slash = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/);
+            const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+            if (!slash && !iso) return null;
+            let year = Number(slash ? slash[3] : iso[1]);
+            const month = Number(slash ? slash[1] : iso[2]);
+            const day = Number(slash ? slash[2] : iso[3]);
+            if (slash && slash[3].length === 2) year += year < 50 ? 2000 : 1900;
+            const parsed = new Date(year, month - 1, day);
+            if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) return null;
             return parsed;
+        }
+
+        function normalizeWorkoutDates(rows, fallbackDate = new Date()) {
+            // A new row may say "12/30". Infer its year from dated rows, never
+            // from the browser's default year of 2001 for month/day strings.
+            const followingDates = [];
+            let following = null;
+            for (let i = rows.length - 1; i >= 0; i--) {
+                const explicit = fixDate((rows[i]?.[0] || '').trim());
+                if (explicit) following = explicit;
+                followingDates[i] = following;
+            }
+
+            let previous = null;
+            return rows.map((row, i) => {
+                if (!row) return row;
+                const text = (row[0] || '').trim();
+                let date = fixDate(text);
+                const next = followingDates[i + 1];
+                // Preserve the old import's isolated bad-year correction only when
+                // both neighboring dates bracket the corrected workout date.
+                if (date && previous && next && previous.getFullYear() === next.getFullYear()
+                    && date.getFullYear() === previous.getFullYear() + 3) {
+                    const corrected = fixDate(`${date.getMonth() + 1}/${date.getDate()}/${previous.getFullYear()}`);
+                    if (corrected && corrected >= previous && corrected <= next) date = corrected;
+                }
+                const short = text.match(/^(\d{1,2})\/(\d{1,2})$/);
+                if (!date && short) {
+                    const month = Number(short[1]);
+                    const reference = previous || followingDates[i] || fallbackDate;
+                    let year = reference.getFullYear();
+                    if (previous && reference.getMonth() + 1 - month > 6) year++;
+                    if (!previous && followingDates[i] && month - (reference.getMonth() + 1) > 6) year--;
+                    date = fixDate(`${month}/${Number(short[2])}/${year}`);
+                }
+                if (!date) return row;
+                previous = date;
+                const normalized = row.slice();
+                normalized[0] = `${date.getMonth() + 1}/${date.getDate()}/${date.getFullYear()}`;
+                return normalized;
+            });
         }
 
         // Volume vs rep-weighted mean, colored by date.
@@ -486,7 +532,7 @@
 
             const rows = parseCSV(text);
             // CSV endpoints can return one or two header rows; keep every dated workout.
-            const dataRows = rows.filter(row => row.length > 1 && fixDate((row[0] || '').trim()));
+            const dataRows = normalizeWorkoutDates(rows).filter(row => row && row.length > 1 && fixDate((row[0] || '').trim()));
 
             const bench = extractVolume(dataRows, 1, 5);
             const benchTop = extractTopWeight(dataRows, 1, 5, 'maxSet');

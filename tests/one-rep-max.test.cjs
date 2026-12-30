@@ -180,4 +180,75 @@ test('all three 1RM charts overlay a separate trend on the original markers', as
     }
 });
 
+test('calendar parsing validates dates and preserves explicit future years', () => {
+    const { context } = createPage();
+    assert.equal(context.fixDate('1/2/2027').getFullYear(), 2027);
+    assert.equal(context.fixDate('1/2/2029').getFullYear(), 2029);
+    const iso = context.fixDate('2027-01-02');
+    assert.equal(iso.getFullYear(), 2027);
+    assert.equal(iso.getMonth(), 0);
+    assert.equal(iso.getDate(), 2);
+    assert.equal(context.fixDate('2/29/2028').getDate(), 29);
+    for (const invalid of ['12/30', '2/30/2026', '2/29/2027', '13/1/2026', 'Date', '']) {
+        assert.equal(context.fixDate(invalid), null, invalid);
+    }
+});
+
+test('yearless workout dates inherit context and roll over into the new year', () => {
+    const { context } = createPage();
+    const rows = ['12/27/2026', '12/30', '1/2', '1/5', '2/6/2028', '2/29']
+        .map(date => workout(date, { 1: '5x130' }));
+    const original = JSON.stringify(rows);
+    const normalized = context.normalizeWorkoutDates(rows);
+    assert.equal(JSON.stringify(normalized.map(row => row[0])),
+        JSON.stringify(['12/27/2026', '12/30/2026', '1/2/2027', '1/5/2027', '2/6/2028', '2/29/2028']));
+    assert.equal(JSON.stringify(rows), original);
+});
+
+test('a leading yearless date uses following context, or the supplied fallback year', () => {
+    const { context } = createPage();
+    const normalized = context.normalizeWorkoutDates([
+        ['Date', 'Bench'], workout('12/30'), workout('1/2/2027')
+    ]);
+    assert.equal(normalized[0][0], 'Date');
+    assert.equal(normalized[1][0], '12/30/2026');
+    const standalone = context.normalizeWorkoutDates([workout('12/30')], new Date('12/30/2026'));
+    assert.equal(standalone[0][0], '12/30/2026');
+});
+
+test('an isolated imported year typo is corrected only with bracketing date context', () => {
+    const { context } = createPage();
+    const normalized = context.normalizeWorkoutDates([
+        workout('11/14/2025'), workout('11/16/2028'), workout('11/18/2025'), workout('1/2/2029')
+    ]);
+    assert.equal(normalized[1][0], '11/16/2025');
+    assert.equal(normalized[3][0], '1/2/2029');
+    const outside = context.normalizeWorkoutDates([
+        workout('11/14/2025'), workout('12/16/2028'), workout('11/18/2025')
+    ]);
+    assert.equal(outside[1][0], '12/16/2028');
+});
+
+test('a new month/day row appears at its correct date in every relevant chart', async () => {
+    const rows = [
+        ['Date', 'Bench'],
+        workout('12/27/2026', { 1: '175', 6: '320', 11: '5x130' }),
+        workout('12/30', { 1: '190', 2: '175', 3: '175', 4: '6x155', 5: '6x155',
+            6: '325', 7: '3x275', 8: '3x275', 11: '5x135' })
+    ];
+    const { context, plots } = createPage(rows.map(row => row.join(',')).join('\n'));
+    await context.loadData();
+    for (const lift of ['bench', 'deadlift', 'squat']) {
+        const trace = plots.get(`plot-${lift}-1rm`).traces[0];
+        assert.equal(trace.x.at(-1).getFullYear(), 2026);
+        assert.equal(trace.x.at(-1).getMonth(), 11);
+        assert.equal(trace.x.at(-1).getDate(), 30);
+        assert.equal(trace.customdata.at(-1)[0], '12/30/2026');
+    }
+    assert.equal(plots.get('plot-bench-1rm').traces[0].y.at(-1), 190);
+    assert.equal(plots.get('plot-deadlift-1rm').traces[0].y.at(-1), 325);
+    assert.match(plots.get('plot-bench').traces.at(-1).text.at(-1), /^12\/30\/2026/);
+    assert.equal(plots.get('plot-deadlift').traces[0].x.at(-1).getFullYear(), 2026);
+});
+
 module.exports = { createPage };
