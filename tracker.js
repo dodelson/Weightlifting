@@ -1,6 +1,8 @@
 const trackerSettings = {
     sheet: document.body.dataset.sheet || 'Scott',
-    smoothingDays: Number(document.body.dataset.smoothingDays || 15)
+    smoothingDays: Number(document.body.dataset.smoothingDays || 15),
+    trend: document.body.dataset.trend || 'gaussian',
+    windowDays: Number(document.body.dataset.windowDays || 60)
 };
 
 function parseSet(val) {
@@ -286,6 +288,40 @@ function smoothOneRepMax(data, bandwidthDays = 15) {
     return { dates, values };
 }
 
+function rollingUpperPercentile(data, windowDays = 60) {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const dailyBest = new Map();
+    for (let i = 0; i < data.dates.length; i++) {
+        const date = data.dates[i], value = data.oneRepMaxes[i];
+        if (!Number.isFinite(date?.getTime()) || !Number.isFinite(value) || value <= 0) continue;
+        // Calendar-day indices keep the lookback consistent across daylight saving.
+        const day = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / dayMs;
+        if (!dailyBest.has(day) || value > dailyBest.get(day)) dailyBest.set(day, value);
+    }
+    const samples = [...dailyBest].map(([day, value]) => ({ day, value })).sort((a, b) => a.day - b.day);
+    const dates = [], values = [], counts = [];
+    if (!samples.length) return { dates, values, counts };
+
+    let left = 0, right = 0;
+    for (let day = samples[0].day; day <= samples[samples.length - 1].day; day++) {
+        // Trailing interval (day - windowDays, day]: future workouts never affect history.
+        while (right < samples.length && samples[right].day <= day) right++;
+        while (left < right && samples[left].day <= day - windowDays) left++;
+        const window = samples.slice(left, right).map(sample => sample.value).sort((a, b) => a - b);
+        const utc = new Date(day * dayMs);
+        dates.push(new Date(utc.getUTCFullYear(), utc.getUTCMonth(), utc.getUTCDate()));
+        counts.push(window.length);
+        if (!window.length) {
+            values.push(null);
+        } else {
+            // Linearly interpolate the 90th percentile at index 0.9 * (n - 1).
+            const index = 0.9 * (window.length - 1), lower = Math.floor(index);
+            values.push(window[lower] + (window[Math.ceil(index)] - window[lower]) * (index - lower));
+        }
+    }
+    return { dates, values, counts };
+}
+
 function makeColorbar(dateNums) {
     const valid = dateNums.filter(d => d > 0);
     const mn = Math.min(...valid), mx = Math.max(...valid);
@@ -415,10 +451,13 @@ function plotOneRepMax(divId, data, title) {
         hovertemplate: '%{customdata[0]}<br>Estimated 1RM: %{y:.1f} lb<br>Set: %{customdata[1]} reps &times; %{customdata[2]} lb<extra></extra>',
         showlegend: false
     };
-    const trend = smoothOneRepMax(data, trackerSettings.smoothingDays);
+    const upperPercentile = trackerSettings.trend === 'upper-percentile';
+    const trend = upperPercentile
+        ? rollingUpperPercentile(data, trackerSettings.windowDays)
+        : smoothOneRepMax(data, trackerSettings.smoothingDays);
     const traces = [trace];
     if (trend.dates.length) {
-        traces.push({
+        const trendTrace = {
             x: trend.dates,
             y: trend.values,
             mode: 'lines',
@@ -427,7 +466,12 @@ function plotOneRepMax(divId, data, title) {
             connectgaps: false,
             hovertemplate: '%{x|%b %d, %Y}<br>Smoothed 1RM: %{y:.1f} lb<extra>Trend</extra>',
             showlegend: false
-        });
+        };
+        if (upperPercentile) {
+            trendTrace.customdata = trend.counts;
+            trendTrace.hovertemplate = `%{x|%b %d, %Y}<br>${trackerSettings.windowDays}-day 90th percentile: %{y:.1f} lb<br>Workout days: %{customdata}<extra>Upper trend</extra>`;
+        }
+        traces.push(trendTrace);
     }
     const layout = {
         title: { text: `${title} (estimated 1RM)`, font: { color: '#333', size: 20 } },

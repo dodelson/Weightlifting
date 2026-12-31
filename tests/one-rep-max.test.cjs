@@ -264,7 +264,7 @@ test('Recent replaces Joe in navigation and shares all eight Scott plots', async
     assert.match(scottHtml, /href="joe\.html">Recent<\/a>/);
     assert.match(recentHtml, /href="index\.html">Scott<\/a>/);
     assert.match(recentHtml, /class="current">Recent<\/span>/);
-    assert.match(recentHtml, /Gaussian smoothing \(60-day bandwidth\)/);
+    assert.match(recentHtml, /90th percentile of daily best estimates over the past 60 days/);
     assert.match(scottHtml, /Gaussian smoothing \(15-day bandwidth\)/);
     for (const html of [scottHtml, recentHtml]) assert.match(html, /src="tracker\.js"/);
     const csv = [
@@ -303,7 +303,7 @@ test('an unavailable Recent tab shows an error without falling back to Scott or 
     assert.equal(plots.size, 0);
 });
 
-test('Recent uses broader 60-day smoothing while Scott retains 15 days and identical raw points', async () => {
+test('Recent uses a 60-day upper percentile while Scott retains Gaussian smoothing and identical raw points', async () => {
     const csv = [
         ['Date', 'Bench'],
         workout('1/1/2026', { 1: '5x100', 6: '5x100', 11: '5x100' }),
@@ -321,12 +321,73 @@ test('Recent uses broader 60-day smoothing while Scott retains 15 days and ident
         assert.equal(smooth.length, 2);
         assert.equal(smooth[0].mode, 'markers');
         assert.equal(JSON.stringify(normal[0].y), JSON.stringify(smooth[0].y));
-        const peak = normal[1].x.findIndex(date => date?.getTime() === new Date('2/1/2026').getTime());
-        assert.ok(smooth[1].y[peak] < normal[1].y[peak]);
-        const reference = recent.context.smoothOneRepMax({ dates: smooth[0].x, oneRepMaxes: smooth[0].y }, 60);
+        const reference = recent.context.rollingUpperPercentile({ dates: smooth[0].x, oneRepMaxes: smooth[0].y }, 60);
         assert.equal(JSON.stringify(smooth[1].y), JSON.stringify(reference.values));
+        assert.equal(JSON.stringify(smooth[1].customdata), JSON.stringify(reference.counts));
+        assert.match(smooth[1].hovertemplate, /60-day 90th percentile/);
+        assert.match(normal[1].hovertemplate, /Smoothed 1RM/);
+        const gaussian = scott.context.smoothOneRepMax({ dates: normal[0].x, oneRepMaxes: normal[0].y }, 15);
+        assert.equal(JSON.stringify(normal[1].y), JSON.stringify(gaussian.values));
         assert.equal(smooth[1].connectgaps, false);
     }
+});
+
+function percentileData(dates, values) {
+    return { dates: dates.map(date => new Date(date)), oneRepMaxes: values };
+}
+
+test('the upper trend interpolates the 90th percentile and excludes days at the 60-day boundary', () => {
+    const { context } = createPage();
+    const trend = context.rollingUpperPercentile(percentileData(
+        ['1/1/2026', '1/31/2026', '3/2/2026'], [300, 200, 100]
+    ));
+    near(trend.values[30], 290);
+    assert.equal(trend.counts[30], 2);
+    // March 2 is exactly 60 calendar days after January 1, so the 300 has expired.
+    near(trend.values.at(-1), 190);
+    assert.equal(trend.counts.at(-1), 2);
+});
+
+test('future workouts cannot change the percentile trend for earlier dates', () => {
+    const { context } = createPage();
+    const before = context.rollingUpperPercentile(percentileData(['1/1/2026', '1/10/2026'], [100, 150]));
+    const after = context.rollingUpperPercentile(percentileData(['1/1/2026', '1/10/2026', '2/1/2026'], [100, 150, 500]));
+    assert.equal(JSON.stringify(before.values), JSON.stringify(after.values.slice(0, before.values.length)));
+    assert.equal(before.values[0], 100);
+});
+
+test('the percentile trend counts daily bests once and preserves the input observations', () => {
+    const { context } = createPage();
+    const data = percentileData(['1/2/2026', '1/1/2026', '1/1/2026'], [150, 100, 200]);
+    const original = JSON.stringify(data);
+    const trend = context.rollingUpperPercentile(data);
+    assert.equal(trend.values[0], 200);
+    assert.equal(trend.counts[0], 1);
+    near(trend.values[1], 195);
+    assert.equal(trend.counts[1], 2);
+    assert.equal(JSON.stringify(data), original);
+});
+
+test('empty percentile windows produce gaps and single observations retain their value', () => {
+    const { context } = createPage();
+    assert.equal(context.rollingUpperPercentile({ dates: [], oneRepMaxes: [] }).dates.length, 0);
+    const single = context.rollingUpperPercentile(percentileData(['1/1/2026'], [250]));
+    assert.equal(single.values.length, 1);
+    assert.equal(single.values[0], 250);
+    const gap = context.rollingUpperPercentile(percentileData(['1/1/2026', '4/1/2026'], [250, 275]));
+    assert.equal(gap.values[59], 250);
+    assert.equal(gap.values[60], null);
+    assert.equal(gap.counts[60], 0);
+    assert.equal(gap.values.at(-1), 275);
+    assert.equal(gap.counts.at(-1), 1);
+});
+
+test('the lookback uses calendar days across daylight saving changes', () => {
+    const { context } = createPage();
+    const trend = context.rollingUpperPercentile(percentileData(['2/1/2026', '4/2/2026'], [300, 100]));
+    assert.equal(trend.dates.length, 61);
+    assert.equal(trend.values.at(-1), 100);
+    assert.equal(trend.counts.at(-1), 1);
 });
 
 module.exports = { createPage };

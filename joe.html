@@ -44,7 +44,7 @@
         nav .current { font-weight: 600; color: #333; }
     </style>
 </head>
-<body data-sheet="Recent" data-smoothing-days="60">
+<body data-sheet="Recent" data-trend="upper-percentile" data-window-days="60">
     <nav>
         <a href="index.html">Scott</a> | <span class="current">Recent</span>
     </nav>
@@ -55,7 +55,7 @@
     <div id="loading">Fetching data...</div>
     <div id="plot-bench" class="plot"></div>
     <div id="plot-bench-top" class="plot"></div>
-    <p class="estimate-note">Estimated 1RM uses Epley: weight &times; (1 + reps / 30) for sets of 2&ndash;10 reps; singles use the recorded weight. Each date shows the best estimate across its sets. Entries with unknown set breaks are excluded. The orange curve uses Gaussian smoothing (60-day bandwidth); breaks longer than 60 days are left blank.</p>
+    <p class="estimate-note">Estimated 1RM uses Epley: weight &times; (1 + reps / 30) for sets of 2&ndash;10 reps; singles use the recorded weight. Each date shows the best estimate across its sets. Entries with unknown set breaks are excluded. The orange curve shows the 90th percentile of daily best estimates over the past 60 days. Hover to see how many workout days contribute; periods with no workouts in that window are left blank.</p>
     <div id="plot-bench-1rm" class="plot"></div>
     <div id="plot-deadlift" class="plot"></div>
     <div id="plot-deadlift-1rm" class="plot"></div>
