@@ -4,18 +4,22 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const html = readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
-const script = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
-    .map(match => match[1]).find(source => source.includes('function parseSet'))
+const siteRoot = path.join(__dirname, '..');
+const script = readFileSync(path.join(siteRoot, 'tracker.js'), 'utf8')
     .replace(/\n\s*loadData\(\);\s*$/, '');
 
-function createPage(csv = '') {
+function createPage(csv = '', { page = 'index.html', fetchImpl } = {}) {
+    const html = readFileSync(path.join(siteRoot, page), 'utf8');
+    const body = html.match(/<body\b[^>]*>/)[0];
+    const dataset = Object.fromEntries([...body.matchAll(/data-([\w-]+)="([^"]*)"/g)]
+        .map(match => [match[1].replace(/-([a-z])/g, (_, char) => char.toUpperCase()), match[2]]));
     const nodes = new Map([...html.matchAll(/id="([^"]+)"/g)]
         .map(match => [match[1], { textContent: '', style: {} }]));
     const plots = new Map();
+    const requests = [];
     const context = vm.createContext({
         console,
-        document: { getElementById: id => {
+        document: { body: { dataset }, getElementById: id => {
             assert.ok(nodes.has(id), `Missing chart element: ${id}`);
             return nodes.get(id);
         } },
@@ -23,10 +27,13 @@ function createPage(csv = '') {
             newPlot: (id, traces, layout) => plots.set(id, { traces, layout }),
             purge: id => plots.delete(id)
         },
-        fetch: async () => ({ ok: true, text: async () => csv })
+        fetch: async (url, options) => {
+            requests.push({ url, options });
+            return fetchImpl ? fetchImpl(url, options) : { ok: true, text: async () => csv };
+        }
     });
     vm.runInContext(script, context);
-    return { context, plots, nodes };
+    return { context, plots, nodes, requests };
 }
 
 function workout(date, cells = {}) {
@@ -249,6 +256,77 @@ test('a new month/day row appears at its correct date in every relevant chart', 
     assert.equal(plots.get('plot-deadlift-1rm').traces[0].y.at(-1), 325);
     assert.match(plots.get('plot-bench').traces.at(-1).text.at(-1), /^12\/30\/2026/);
     assert.equal(plots.get('plot-deadlift').traces[0].x.at(-1).getFullYear(), 2026);
+});
+
+test('Recent replaces Joe in navigation and shares all eight Scott plots', async () => {
+    const scottHtml = readFileSync(path.join(siteRoot, 'index.html'), 'utf8');
+    const recentHtml = readFileSync(path.join(siteRoot, 'joe.html'), 'utf8');
+    assert.match(scottHtml, /href="joe\.html">Recent<\/a>/);
+    assert.match(recentHtml, /href="index\.html">Scott<\/a>/);
+    assert.match(recentHtml, /class="current">Recent<\/span>/);
+    assert.match(recentHtml, /Gaussian smoothing \(60-day bandwidth\)/);
+    assert.match(scottHtml, /Gaussian smoothing \(15-day bandwidth\)/);
+    for (const html of [scottHtml, recentHtml]) assert.match(html, /src="tracker\.js"/);
+    const csv = [
+        ['Date', 'Bench'], workout('6/23/2024', { 1: '5x130', 6: '5x200', 11: '5x180' })
+    ].map(row => row.join(',')).join('\n');
+    const scott = createPage(csv);
+    const recent = createPage(csv, { page: 'joe.html' });
+    await scott.context.loadData();
+    await recent.context.loadData();
+    assert.equal(recent.plots.size, 8);
+    assert.deepEqual([...recent.plots.keys()], [...scott.plots.keys()]);
+});
+
+test('each page explicitly requests only its own named spreadsheet tab', async () => {
+    const csv = ['Date,Bench', workout('6/23/2024', { 1: '5x130' }).join(',')].join('\n');
+    for (const [page, sheet] of [['index.html', 'Scott'], ['joe.html', 'Recent']]) {
+        const { context, requests } = createPage(csv, { page });
+        await context.loadData();
+        assert.equal(requests.length, 1);
+        const url = new URL(requests[0].url);
+        assert.equal(url.searchParams.get('sheet'), sheet);
+        assert.equal(url.searchParams.get('headers'), '0');
+        assert.equal(requests[0].options.cache, 'no-store');
+    }
+});
+
+test('an unavailable Recent tab shows an error without falling back to Scott or Joe', async () => {
+    const { context, requests, nodes, plots } = createPage('', {
+        page: 'joe.html', fetchImpl: async () => ({ ok: false })
+    });
+    await context.loadData();
+    assert.equal(requests.length, 1);
+    assert.equal(new URL(requests[0].url).searchParams.get('sheet'), 'Recent');
+    assert.equal(nodes.get('status').textContent, 'Error');
+    assert.match(nodes.get('loading').textContent, /Failed to fetch Recent data/);
+    assert.equal(plots.size, 0);
+});
+
+test('Recent uses broader 60-day smoothing while Scott retains 15 days and identical raw points', async () => {
+    const csv = [
+        ['Date', 'Bench'],
+        workout('1/1/2026', { 1: '5x100', 6: '5x100', 11: '5x100' }),
+        workout('2/1/2026', { 1: '5x160', 6: '5x160', 11: '5x160' }),
+        workout('3/1/2026', { 1: '5x100', 6: '5x100', 11: '5x100' })
+    ].map(row => row.join(',')).join('\n');
+    const scott = createPage(csv);
+    const recent = createPage(csv, { page: 'joe.html' });
+    await scott.context.loadData();
+    await recent.context.loadData();
+    for (const lift of ['bench', 'deadlift', 'squat']) {
+        const normal = scott.plots.get(`plot-${lift}-1rm`).traces;
+        const smooth = recent.plots.get(`plot-${lift}-1rm`).traces;
+        assert.equal(normal.length, 2);
+        assert.equal(smooth.length, 2);
+        assert.equal(smooth[0].mode, 'markers');
+        assert.equal(JSON.stringify(normal[0].y), JSON.stringify(smooth[0].y));
+        const peak = normal[1].x.findIndex(date => date?.getTime() === new Date('2/1/2026').getTime());
+        assert.ok(smooth[1].y[peak] < normal[1].y[peak]);
+        const reference = recent.context.smoothOneRepMax({ dates: smooth[0].x, oneRepMaxes: smooth[0].y }, 60);
+        assert.equal(JSON.stringify(smooth[1].y), JSON.stringify(reference.values));
+        assert.equal(smooth[1].connectgaps, false);
+    }
 });
 
 module.exports = { createPage };

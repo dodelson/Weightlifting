@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Joe — Lifting Tracker</title>
+    <title>Recent — Lifting Tracker</title>
     <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -37,9 +37,17 @@
         }
         button:hover { background: #ddd; }
         #loading { padding: 40px; font-size: 18px; }
+        .estimate-note { max-width: 900px; padding: 0 16px; margin-bottom: 16px; font-size: 13px; line-height: 1.5; color: #666; }
+        nav { padding: 12px; font-size: 14px; }
+        nav a { color: #4575b4; text-decoration: none; margin: 0 8px; }
+        nav a:hover { text-decoration: underline; }
+        nav .current { font-weight: 600; color: #333; }
     </style>
 </head>
-<body>
+<body data-sheet="Recent" data-smoothing-days="60">
+    <nav>
+        <a href="index.html">Scott</a> | <span class="current">Recent</span>
+    </nav>
     <div class="controls">
         <span id="status">Loading...</span>
         <button onclick="loadData()">Refresh</button>
@@ -47,321 +55,14 @@
     <div id="loading">Fetching data...</div>
     <div id="plot-bench" class="plot"></div>
     <div id="plot-bench-top" class="plot"></div>
+    <p class="estimate-note">Estimated 1RM uses Epley: weight &times; (1 + reps / 30) for sets of 2&ndash;10 reps; singles use the recorded weight. Each date shows the best estimate across its sets. Entries with unknown set breaks are excluded. The orange curve uses Gaussian smoothing (60-day bandwidth); breaks longer than 60 days are left blank.</p>
+    <div id="plot-bench-1rm" class="plot"></div>
     <div id="plot-deadlift" class="plot"></div>
+    <div id="plot-deadlift-1rm" class="plot"></div>
+    <div id="plot-squat-volume" class="plot"></div>
     <div id="plot-squat" class="plot"></div>
+    <div id="plot-squat-1rm" class="plot"></div>
 
-    <script>
-        function parseSet(val) {
-            const empty = { reps: 0, repsPerSet: 0, weight: 0 };
-            if (!val) return empty;
-            val = val.trim();
-            if (!val) return empty;
-            if (/[a-zA-Z]/.test(val.replace(/x/gi, ''))) return empty;
-
-            const parts = val.split(/x/i);
-            if (parts.length === 1) {
-                const w = parseFloat(parts[0]);
-                return isNaN(w) ? empty : { reps: 1, repsPerSet: 1, weight: w };
-            } else if (parts.length === 2) {
-                const a = parseFloat(parts[0]);
-                const b = parseFloat(parts[1]);
-                if (isNaN(a) || isNaN(b)) return empty;
-                return { reps: a, repsPerSet: a, weight: b };
-            } else if (parts.length === 3) {
-                const sets = parseFloat(parts[0]);
-                const repsPerSet = parseFloat(parts[1]);
-                const w = parseFloat(parts[2]);
-                if (isNaN(sets) || isNaN(repsPerSet) || isNaN(w)) return empty;
-                return { reps: sets * repsPerSet, repsPerSet, weight: w };
-            }
-            return empty;
-        }
-
-        function parseCSV(text) {
-            const rows = [];
-            let current = '';
-            let inQuotes = false;
-            const lines = [];
-
-            for (let i = 0; i < text.length; i++) {
-                const ch = text[i];
-                if (ch === '"') {
-                    if (inQuotes && text[i + 1] === '"') {
-                        current += '"';
-                        i++;
-                    } else {
-                        inQuotes = !inQuotes;
-                    }
-                } else if (ch === ',' && !inQuotes) {
-                    lines.push(current);
-                    current = '';
-                } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
-                    lines.push(current);
-                    current = '';
-                    rows.push(lines.splice(0));
-                    if (ch === '\r' && text[i + 1] === '\n') i++;
-                } else {
-                    current += ch;
-                }
-            }
-            if (current || lines.length) {
-                lines.push(current);
-                rows.push(lines.splice(0));
-            }
-            return rows;
-        }
-
-        function fixDate(dateStr) {
-            let parsed = new Date(dateStr);
-            if (isNaN(parsed.getTime())) return null;
-            if (parsed.getFullYear() > 2026) {
-                parsed.setFullYear(parsed.getFullYear() - 3);
-            }
-            return parsed;
-        }
-
-        function extractBench(dataRows, colStart, colEnd) {
-            const dates = [], volumes = [], means = [], hoverTexts = [], dateNums = [];
-            for (const row of dataRows) {
-                if (!row || row.length < 2) continue;
-                const dateStr = (row[0] || '').trim();
-                if (!dateStr) continue;
-
-                let totalVolume = 0, totalReps = 0, hasData = false;
-                for (let c = colStart; c <= colEnd && c < row.length; c++) {
-                    const parsed = parseSet(row[c]);
-                    if (parsed.reps > 0 && parsed.weight > 0) {
-                        totalVolume += parsed.reps * parsed.weight;
-                        totalReps += parsed.reps;
-                        hasData = true;
-                    }
-                }
-                if (!hasData) continue;
-
-                const dateObj = fixDate(dateStr);
-                if (!dateObj) continue;
-
-                const meanWeight = totalVolume / totalReps;
-                dates.push(dateStr);
-                dateNums.push(dateObj.getTime());
-                volumes.push(totalVolume);
-                means.push(meanWeight);
-                hoverTexts.push(`${dateStr}<br>Mean: ${meanWeight.toFixed(1)}<br>Volume: ${totalVolume}`);
-            }
-            return { dates, dateNums, volumes, means, hoverTexts };
-        }
-
-        function extractTopWeight(dataRows, colStart, colEnd, mode) {
-            const useMaxSet = mode === 'maxSet';
-            const dates = [], topWeights = [], repsAtTop = [], hoverTexts = [];
-            for (const row of dataRows) {
-                if (!row || row.length < 2) continue;
-                const dateStr = (row[0] || '').trim();
-                if (!dateStr) continue;
-
-                const dateObj = fixDate(dateStr);
-                if (!dateObj) continue;
-
-                const sets = [];
-                let hasData = false;
-                for (let c = colStart; c <= colEnd && c < row.length; c++) {
-                    const parsed = parseSet(row[c]);
-                    if (parsed.reps > 0 && parsed.weight > 0) {
-                        sets.push(parsed);
-                        hasData = true;
-                    }
-                }
-                if (!hasData) continue;
-
-                let maxWeight = 0;
-                for (const s of sets) {
-                    if (s.weight > maxWeight) maxWeight = s.weight;
-                }
-                let repsTop = 0;
-                for (const s of sets) {
-                    if (s.weight !== maxWeight) continue;
-                    if (useMaxSet) {
-                        if (s.repsPerSet > repsTop) repsTop = s.repsPerSet;
-                    } else {
-                        repsTop += s.reps;
-                    }
-                }
-
-                const repsLabel = useMaxSet ? 'Reps (top set)' : 'Reps at top';
-                dates.push(dateObj);
-                topWeights.push(maxWeight);
-                repsAtTop.push(repsTop);
-                hoverTexts.push(`${dateStr}<br>Top: ${maxWeight}<br>${repsLabel}: ${repsTop}`);
-            }
-            return { dates, topWeights, repsAtTop, hoverTexts };
-        }
-
-        function makeColorbar(dateNums) {
-            const valid = dateNums.filter(d => d > 0);
-            if (valid.length === 0) return { title: 'Date' };
-            const mn = Math.min(...valid), mx = Math.max(...valid);
-            const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-            const tickvals = [], ticktext = [];
-            const n = mn === mx ? 1 : 4;
-            for (let i = 0; i <= n; i++) {
-                const t = n === 0 ? mn : mn + (mx - mn) * i / n;
-                tickvals.push(t);
-                const d = new Date(t);
-                ticktext.push(`${months[d.getMonth()]} ${d.getFullYear()}`);
-            }
-            return { title: 'Date', tickvals, ticktext };
-        }
-
-        function plotBench(divId, data) {
-            if (data.means.length === 0) {
-                document.getElementById(divId).innerHTML = '<p style="padding:20px;opacity:0.6;">No bench data.</p>';
-                return;
-            }
-            const minMean = Math.min(...data.means);
-            const maxMean = Math.max(...data.means);
-            const pad = Math.max(5, (maxMean - minMean) * 0.2);
-            const xLo = minMean - pad, xHi = maxMean + pad;
-
-            const trace = {
-                x: data.means,
-                y: data.volumes,
-                mode: 'markers',
-                type: 'scatter',
-                marker: {
-                    size: 12,
-                    color: data.dateNums,
-                    colorscale: [
-                        [0, '#d73027'],
-                        [0.25, '#fc8d59'],
-                        [0.5, '#fee08b'],
-                        [0.75, '#91bfdb'],
-                        [1, '#4575b4']
-                    ],
-                    colorbar: makeColorbar(data.dateNums),
-                    line: { width: 1, color: '#666' }
-                },
-                text: data.hoverTexts,
-                hoverinfo: 'text',
-                showlegend: false
-            };
-
-            const refLine = {
-                x: [xLo, xHi],
-                y: [xLo * 15, xHi * 15],
-                mode: 'lines',
-                type: 'scatter',
-                line: { dash: 'dash', color: 'rgba(0,0,0,0.2)', width: 1.5 },
-                hoverinfo: 'skip',
-                showlegend: false
-            };
-
-            const layout = {
-                title: { text: 'Bench', font: { color: '#333', size: 20 } },
-                xaxis: { title: 'Mean', gridcolor: '#e0e0e0' },
-                yaxis: { title: 'Volume', gridcolor: '#e0e0e0' },
-                showlegend: false,
-                paper_bgcolor: '#ffffff',
-                plot_bgcolor: '#ffffff',
-                margin: { t: 50, b: 50, l: 60, r: 20 }
-            };
-
-            Plotly.newPlot(divId, [refLine, trace], layout, { responsive: true, displayModeBar: false });
-        }
-
-        function plotTopWeight(divId, data, title, satReps) {
-            if (data.topWeights.length === 0) {
-                document.getElementById(divId).innerHTML = `<p style="padding:20px;opacity:0.6;">No ${title.toLowerCase()} data.</p>`;
-                return;
-            }
-            const capReps = satReps || Math.max(...data.repsAtTop);
-            const sizes = data.repsAtTop.map(r => 6 + (Math.min(r, capReps) / capReps) * 24);
-
-            const trace = {
-                x: data.dates,
-                y: data.topWeights,
-                mode: 'markers',
-                type: 'scatter',
-                marker: {
-                    size: sizes,
-                    color: data.repsAtTop.map(r => Math.min(r, capReps)),
-                    cmin: 0,
-                    cmax: capReps,
-                    colorscale: [
-                        [0, '#fee08b'],
-                        [0.5, '#fc8d59'],
-                        [1, '#d73027']
-                    ],
-                    colorbar: { title: 'Reps at top' },
-                    line: { width: 1, color: '#666' }
-                },
-                text: data.hoverTexts,
-                hoverinfo: 'text',
-                showlegend: false
-            };
-
-            const layout = {
-                title: { text: title, font: { color: '#333', size: 20 } },
-                xaxis: { title: 'Date', gridcolor: '#e0e0e0', type: 'date' },
-                yaxis: { title: 'Top Weight', gridcolor: '#e0e0e0' },
-                showlegend: false,
-                paper_bgcolor: '#ffffff',
-                plot_bgcolor: '#ffffff',
-                margin: { t: 50, b: 50, l: 60, r: 20 }
-            };
-
-            Plotly.newPlot(divId, [trace], layout, { responsive: true, displayModeBar: false });
-        }
-
-        async function loadData() {
-            document.getElementById('loading').style.display = 'block';
-            document.getElementById('status').textContent = 'Loading...';
-
-            const urls = [
-                'https://docs.google.com/spreadsheets/d/1SlEJF74TRMOfuJFkaV0DX6n5SLbGs2PDiyeAyC_2hEQ/gviz/tq?tqx=out:csv&sheet=Joe',
-                'https://docs.google.com/spreadsheets/d/1SlEJF74TRMOfuJFkaV0DX6n5SLbGs2PDiyeAyC_2hEQ/export?format=csv&sheet=Joe'
-            ];
-
-            let text = null;
-            for (const url of urls) {
-                try {
-                    const resp = await fetch(url, { redirect: 'follow' });
-                    if (resp.ok) {
-                        text = await resp.text();
-                        break;
-                    }
-                } catch (e) {
-                    console.warn('Fetch failed for', url, e);
-                }
-            }
-
-            if (!text) {
-                document.getElementById('loading').textContent = 'Failed to fetch data. Try refreshing.';
-                document.getElementById('status').textContent = 'Error';
-                return;
-            }
-
-            const rows = parseCSV(text);
-            const dataRows = rows.slice(1);
-
-            // Joe sheet columns: Date | Bench×5 (1-5) | Deadlift×4 (6-9) | Squat×5 (10-14)
-            const bench = extractBench(dataRows, 1, 5);
-            const benchTop = extractTopWeight(dataRows, 1, 5, 'maxSet');
-            const deadlift = extractTopWeight(dataRows, 6, 9, 'total');
-            const squat = extractTopWeight(dataRows, 10, 14, 'maxSet');
-
-            document.getElementById('loading').style.display = 'none';
-
-            plotBench('plot-bench', bench);
-            plotTopWeight('plot-bench-top', benchTop, 'Bench (top set)', 5);
-            plotTopWeight('plot-deadlift', deadlift, 'Deadlift', 5);
-            plotTopWeight('plot-squat', squat, 'Squat', 7);
-
-            const now = new Date();
-            document.getElementById('status').textContent =
-                `Last updated: ${now.toLocaleString()}`;
-        }
-
-        loadData();
-    </script>
+    <script src="tracker.js"></script>
 </body>
 </html>
